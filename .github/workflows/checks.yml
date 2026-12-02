@@ -1,0 +1,66 @@
+# Every push and every pull request runs the checks a developer runs by hand: types, lint,
+# contrast, the unit and database tests with the coverage minimums, the production bundle and
+# the browser tests on the unbundled modules and on the bundle.
+name: checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # the same image and the same account as compose.dev.yml
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: npm_monitor
+          POSTGRES_PASSWORD: dev
+          POSTGRES_DB: npm_monitor
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U npm_monitor -d npm_monitor"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://npm_monitor:dev@127.0.0.1:55432/npm_monitor
+      E2E_ADMIN_URL: postgres://npm_monitor:dev@127.0.0.1:55432/postgres
+      # a missing browser or database fails the run instead of skipping the suite
+      E2E_REQUIRED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+
+      - name: Types of the server, the tests and the client services
+        run: npm run typecheck
+      - name: Lint and format
+        run: npm run lint
+      - name: Text contrast of both palettes
+        run: node scripts/ui-contrast.mjs
+      - name: Generated files are up to date
+        run: |
+          node scripts/api-spec.mjs --check
+          node scripts/api-types.mjs --check
+
+      - name: Unit, component and database tests with coverage minimums
+        run: npm run test:coverage
+
+      - name: Browser tests on the unbundled modules
+        run: npm run test:e2e
+      - name: Production bundle
+        run: npm run build:web
+      - name: Browser tests on the bundle
+        run: npm run test:e2e
+        env:
+          E2E_BUNDLE: '1'
