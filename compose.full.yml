@@ -1,0 +1,184 @@
+# The whole system on one machine with Docker, nothing else installed: the database and the
+# seven services of the pipeline. For a reviewer, a demonstration or a new deployment.
+#
+#   cp .env.example .env                              # optional: GITHUB_TOKEN, ANALYST_TOKEN
+#   docker compose -f compose.full.yml up -d --build
+#   open http://127.0.0.1:8090/npm/
+#   docker compose -f compose.full.yml down           # add -v to remove the data too
+#
+# The collector starts at the current head of the npm registry feed, so the dashboard fills
+# with live publications within a minute. Production uses docker-compose.yml instead: there
+# the database is the PostgreSQL of the host, with its nightly backup.
+name: npm-monitor-full
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "5"
+
+# Settings of every service. A service reads .env when the file exists (x-app, migrate); the
+# values written here win, so the address of the database and of the web process are fixed.
+# See .env.example for the list.
+x-env: &env
+  DATABASE_URL: postgres://npm_monitor:${POSTGRES_PASSWORD:-dev}@db:5432/npm_monitor
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+
+x-app: &app
+  image: npm-monitor:${IMAGE_TAG:-local}
+  pull_policy: never
+  env_file: &env-file
+    - path: .env
+      required: false
+  restart: unless-stopped
+  logging: *logging
+  init: true
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: npm_monitor
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev}
+      POSTGRES_DB: npm_monitor
+    volumes:
+      - pgdata:/var/lib/postgresql
+    networks: [data]
+    restart: unless-stopped
+    logging: *logging
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U npm_monitor -d npm_monitor"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Builds the image and brings the database to the current structure, then exits.
+  migrate:
+    image: npm-monitor:${IMAGE_TAG:-local}
+    build:
+      context: .
+    pull_policy: build
+    command: ["node", "src/migrate.ts"]
+    env_file: *env-file
+    environment: *env
+    networks: [data]
+    restart: "no"
+    logging: *logging
+    depends_on:
+      db:
+        condition: service_healthy
+
+  collector:
+    <<: *app
+    command: ["node", "src/collector/main.ts"]
+    environment:
+      <<: *env
+      FEED_URL: ${FEED_URL:-https://replicate.npmjs.com/registry}
+    networks: [data, egress]
+    stop_grace_period: 30s
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "node", "src/healthcheck.ts", "collector"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Stage 1 works without the network by design: it is attached to the database only.
+  stage1:
+    <<: *app
+    command: ["node", "src/stage1/main.ts"]
+    environment: *env
+    networks: [data]
+    stop_grace_period: 30s
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "node", "src/healthcheck.ts", "stage1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  stage2:
+    <<: *app
+    command: ["node", "src/stage2/main.ts"]
+    environment:
+      <<: *env
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    networks: [data, egress]
+    stop_grace_period: 30s
+    mem_limit: 512m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "node", "src/healthcheck.ts", "stage2"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  popular:
+    <<: *app
+    command: ["node", "src/popular/main.ts"]
+    environment: *env
+    networks: [data, egress]
+    mem_limit: 256m
+    cpus: 0.25
+    healthcheck:
+      test: ["CMD", "node", "src/healthcheck.ts", "database"]
+      interval: 120s
+      timeout: 10s
+      retries: 3
+
+  maintenance:
+    <<: *app
+    command: ["node", "src/maintenance/main.ts"]
+    environment: *env
+    networks: [data]
+    mem_limit: 128m
+    cpus: 0.25
+    healthcheck:
+      test: ["CMD", "node", "src/healthcheck.ts", "database"]
+      interval: 120s
+      timeout: 10s
+      retries: 3
+
+  # The API and the dashboard. The only service with a published port.
+  web:
+    <<: *app
+    command: ["node", "src/web/main.ts"]
+    environment:
+      <<: *env
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8090"
+      ANALYST_TOKEN: ${ANALYST_TOKEN:-}
+      PUBLIC_DEMO: ${PUBLIC_DEMO:-}
+    ports:
+      - "127.0.0.1:${WEB_PUBLISH_PORT:-8090}:8090"
+    networks: [data, edge]
+    stop_grace_period: 10s
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "node", "src/healthcheck.ts", "web"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+networks:
+  # the database and the services; no route to the outside
+  data:
+    internal: true
+  # outbound requests to the registry and the external sources
+  egress:
+  # the published port of the web service
+  edge:
+
+volumes:
+  pgdata:
