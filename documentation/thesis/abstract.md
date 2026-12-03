@@ -1,9 +1,0 @@
-# Abstract
-
-The object of the project is the process of detecting suspicious publications in the public npm registry. The subject is the automatable side of that process: scoring the stream of publication events from metadata and package history, selecting candidates for enrichment, and producing explainable alerts with durable evidence.
-
-The goal is to design, implement and evaluate a continuous, metadata-based monitoring service that gives security engineers an actionable signal before the advisory. The objectives are: to analyse the current detection and six analogues; to specify verifiable requirements with KPIs; to implement a durable collector of the change feed, a first filtering stage without network requests and an enrichment stage with quota control; to implement storage, a REST API and a dashboard; to evaluate detection quality and the efficiency of the first stage.
-
-The methods are document analysis, measurement of the live change feed and of the quotas of external sources, benchmarking of analogues, two-stage filtering with a weighted sum of explainable features, and replay of documented incidents on a recorded month of registry events.
-
-The result is a working system: seven processes from one container image around a PostgreSQL database, a REST API with an OpenAPI contract and a responsive single-page dashboard. It has collected about 100 000 events a day since 14 October 2026. In the replay period the first stage passed 2.5 % of events to enrichment, which removed 97.5 % of the external requests. Both reference incidents raised an alert in every replay, within 2.5 and 6.6 minutes; of three held-out incidents one raised an alert, later than the target of 10 minutes. In the next 16 days the share of candidates rose to 4.6 %, above the target. About 5 % of a random sample of alerts were confirmed. A single malicious version published from the usual account is not found; this limit is measured and described.
