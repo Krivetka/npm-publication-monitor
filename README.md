@@ -1,121 +1,183 @@
-# npm-publish-monitor
+# npm Publication Monitor — integration with external APIs
 
-Continuous monitoring of npm registry publications with multi-stage filtering — diploma project
-*"Continuous Monitoring System for Early Detection of Suspicious npm Package Publications with
-Multi-Stage Filtering"* (Ivan Kuliashov, European Humanities University).
+This branch holds the application and, of the project documents, the one of this criterion.
+The whole project is on the branch [main](https://github.com/Krivetka/npm-publication-monitor/tree/main).
 
-Thesis documentation — [documentation/](documentation/) (`npm run docs:pdf` builds the explanatory note; it needs Microsoft Word).
+The npm Publication Monitor has no data of its own. Every fact it uses comes from a public
+service: the change feed and the metadata of the npm registry, ecosyste.ms, deps.dev, the
+GitHub REST API and RDAP. This page shows how the system talks to them.
 
-![Pipeline: collector, stage 1 without network requests, stage 2 with enrichment, final score](documentation/thesis/assets/pipeline.svg)
-
-## What it does
-
-- **Collector** reads the registry change feed (`replicate.npmjs.com/registry/_changes`) continuously: cursor and events in one transaction, monthly partitions, recovery with back-off.
-- **Stage 1** scores every event with no network requests — temporal bursts, look-alike names against the top-10 000 packages, revision anomalies, a top-1000 watchlist — and lets through a few percent as candidates.
-- **Stage 2** enriches candidates from the npm registry, ecosyste.ms, deps.dev, GitHub and RDAP under per-source hourly budgets, compares publisher, manifest, versions and repository with the package history, stores an evidence snapshot and raises alerts.
-- **API and dashboard**: REST (OpenAPI 3.1, Swagger UI at `/npm/api/docs`), a WebSocket stream, and a single-page dashboard (Preact, bundled with esbuild for production) with a live feed, event cards with analyst verdicts, statistics and search. The page *My dependencies* shows only the alerts on the packages of a lock file.
-- **Privacy**: see [PRIVACY.md](PRIVACY.md); the dashboard shows the same notice at `/npm/privacy`.
-
-## Status
-
-| Component | Status |
+| | |
 |---|---|
-| Changes-feed collector, partitioned journal | done |
-| Stage 1 and stage 2 | done, calibration v3 / v6 |
-| Database: constraints, triggers, views, roles, retention ([documentation/database/](documentation/database/)) | done |
-| REST API + WebSocket, Swagger UI | done |
-| Single-page dashboard, adaptive layout | done, `/npm/` |
-| Deployment: Docker Compose, health endpoint, log shipping overlay | done |
-| Incident scenarios and experimental evaluation ([evaluation/report.md](evaluation/report.md)) | done |
+| Where the criterion is implemented | `src/collector/feed.ts`, `src/stage2/sources.ts`, `src/stage2/external.ts`, `src/stage2/enrich.ts`, `src/stage2/main.ts`, `src/popular/source.ts`, `src/lib/backoff.ts` |
+| Tests | `test/feed.test.ts`, `test/stage2-external.test.ts`, `test/stage2-registry.test.ts` |
+| Measured use | table `source_usage`; `GET /api/v1/stats/sources`; the *Statistics* page of the dashboard |
+| How to run | section [Running](#running) below |
 
-## Database
+## The sources
 
-PostgreSQL 18, transactional (OLTP). All database materials are in [documentation/database/](documentation/database/):
+| Source | Endpoint | Used by | What it gives | Authentication | Budget |
+|---|---|---|---|---|---|
+| npm registry, change feed | `replicate.npmjs.com/registry/_changes` | collector | every change of a package: name, revision, position | none; `User-Agent` | one poll every 5 s |
+| npm registry, package document | `registry.npmjs.org/<package>` | stage 2 | versions, publisher, maintainers, scripts, dates | none; `User-Agent` | 3 000 per hour |
+| ecosyste.ms, package | `packages.ecosyste.ms/…/packages/<name>` | stage 2 | state of the repository: archived, last activity | none | 2 000 per hour (shared with the next row) |
+| ecosyste.ms, maintainer | `packages.ecosyste.ms/…/maintainers/<login>` | stage 2 | when the publisher was first seen | none | |
+| ecosyste.ms, popular names | `packages.ecosyste.ms/…/package_names` | `popular`, once a day | the 10 000 most downloaded names for the look-alike check | none | ten requests a day |
+| deps.dev | `api.deps.dev/v3/…/versions/<version>` | stage 2 | the source repository in the build attestation | none | 1 000 per hour |
+| GitHub REST API | `api.github.com/repos/<owner>/<repo>/commits/<sha>` | stage 2 | whether the commit of the version exists in the repository | bearer token (optional), API version header | 4 000 per hour with the token, 50 without |
+| RDAP | `rdap.org/domain/<domain>` | stage 2 | registration and expiry date of the publisher's e-mail domain | none | 200 per hour |
 
-| Material | File |
-|---|---|
-| Description of the database part, with the requirements checklist | [documentation/database/README.md](documentation/database/README.md) |
-| Data dictionary: tables, columns, types, keys, constraints, indexes, triggers, views, functions | [documentation/database/data-dictionary.md](documentation/database/data-dictionary.md) |
-| Logical schema | [documentation/database/logical-schema.svg](documentation/database/logical-schema.svg) |
-| DDL script of the whole structure | [documentation/database/schema.sql](documentation/database/schema.sql) |
-| Migrations (source of truth for the structure) | [migrations/](migrations/) |
-| Roles | [deploy/db-roles.sql](deploy/db-roles.sql), [migrations/010_roles.sql](migrations/010_roles.sql) |
-| Test data and reference data | [db/seed/test-data.sql](db/seed/test-data.sql), `npm run db:reference` |
-| Integration tests of the database | [test/db.test.ts](test/db.test.ts); through the API: [test/api-http.test.ts](test/api-http.test.ts) |
-| Tables as the API sees them (ORM schema, compared with the database by a test) | [src/db/schema.ts](src/db/schema.ts) |
+Three schemes of access are in use: an anonymous request with an identifying `User-Agent`
+(`npm-publish-monitor/0.1 (research)`), a bearer token with a pinned API version (GitHub), and
+a redirecting bootstrap service (rdap.org sends the request to the registry of the top-level
+domain). The GitHub token is optional: without it the client lowers its own budget from 4 000
+to 50 requests an hour and the system keeps working.
 
-The structure is created by the migrations only, never by hand. To build the database and check it (Node 24 and Docker):
+## One enrichment
 
-```sh
-npm ci
-cp .env.example .env
-docker compose -f compose.dev.yml up -d --wait   # PostgreSQL 18 on 127.0.0.1:55432
-npm run migrate                                  # structure, reference data, access rights
-npm run db:seed                                  # test data: 15 events in every state
-TEST_DATABASE_URL=postgres://npm_monitor:dev@127.0.0.1:55432/npm_monitor npm test   # 209 tests, 44 of them on the database
+```mermaid
+sequenceDiagram
+  participant Q as queue (database)
+  participant S2 as stage 2
+  participant B as budgets
+  participant R as npm registry
+  participant X as ecosyste.ms, deps.dev,<br/>GitHub, RDAP
+  Q->>S2: next candidate (watchlist first, then by prescore)
+  S2->>B: take a request for "registry"
+  B-->>S2: yes
+  S2->>R: GET package document
+  R-->>S2: 200 / 404 / error
+  alt the document did not come
+    S2->>Q: retry later, delay doubles (5 attempts)
+  else the new version is not in the document yet
+    S2->>Q: defer for 2 minutes
+  else
+    par up to five requests at once
+      S2->>B: take for each source
+      B-->>S2: yes, or no (the request is not sent)
+      S2->>X: GET …
+      X-->>S2: answer, or error
+    end
+    S2->>Q: score, evidence, and for every source: status, "quota" or "error"
+  end
 ```
 
-The password in `.env.example` and `compose.dev.yml` belongs to the local development container only. The repository holds no keys or passwords of the deployment; they live in the server's `.env`.
+## Rate limits and the queue
 
-## API documentation
+- **A budget per source.** `Budget` in `sources.ts` is a token bucket: `perHour` requests an
+  hour, refilled evenly. A request takes a token before it is sent. When the bucket is empty
+  the request is **not sent**: the outcome is `quota`, the skip is counted, and the event
+  keeps a note that this source was not asked.
+- **The limit the server announces.** When GitHub answers 403 or 429 with
+  `x-ratelimit-remaining: 0`, the client reads `x-ratelimit-reset` and pauses the GitHub
+  bucket until that moment (an hour when the header is missing).
+- **Priority.** The queue is the table of stage-1 results that have no stage-2 result. It is
+  read in this order: packages of the watchlist first, then by preliminary score, then by
+  age (`loadQueue` in `stage2/store.ts`). When budgets are short, the most important
+  candidates get them.
+- **Settle time.** A candidate waits 60 seconds before enrichment: the CDN of the registry
+  serves a new version with a delay.
+- **Accounting.** Every request, error and skip is counted per source and hour in
+  `source_usage`. These counters are a result of the research, not only a monitoring aid: they
+  are the cost that stage 1 saves.
 
-The API is described in OpenAPI 3.1. Where to find it:
+## Caching
 
-| What | Where |
+| What | Where | For how long |
+|---|---|---|
+| RDAP answer about a domain | table `rdap_cache` (`domainCache` in `stage2/store.ts`) | 30 days; a hit costs no request and the card says `cached` |
+| The list of popular names | table `popular_package`, one snapshot a day; stage 1 holds it in memory and reads it again every 10 minutes | a day |
+| Repository state | not fetched from GitHub at all: ecosyste.ms mirrors these fields, so the scarce GitHub budget is kept for the commit check | — |
+
+## Retries
+
+| Failure | Reaction |
 |---|---|
-| Guides, tutorials, reference pages, changelog | [documentation/api/](documentation/api/) — start with its [README](documentation/api/README.md) |
-| Getting started | [documentation/api/guides/getting-started.md](documentation/api/guides/getting-started.md) |
-| The specification file | [documentation/api/schemas/openapi.json](documentation/api/schemas/openapi.json) |
-| Interactive reference (Swagger UI) | `/npm/api/docs` on a running instance; the document itself at `/npm/api/v1/openapi.json` |
-| One file per operation with request, answer and error answers | [documentation/api/examples/](documentation/api/examples/) |
+| The feed does not answer or answers with an error | the collector repeats the poll after a delay with exponential back-off and full jitter: a random value under `min(5 min, 1 s · 2^attempt)` (`lib/backoff.ts`). The cursor did not move, so nothing is lost |
+| The package document did not come | the candidate is retried up to five times, with a delay under `min(30 min, 30 s · 2^attempt)`; then it is stored with the kind `error`, so the queue does not stall |
+| The new version is not in the document yet | deferred for two minutes (the CDN delay), not counted as a failure |
+| A secondary source fails or times out | no retry: the event is scored without this source |
+| Writing the result fails | repeated with back-off until it succeeds |
 
-`npm run api:spec` writes the specification file from the code; `npm test` fails when the file
-differs from the contract in the code or an example does not match its schema; `npm run api:lint` runs Redocly CLI over the file.
+Every request has a timeout (`AbortSignal.timeout`): 30 s for the feed, 60 s for stage 2,
+120 s for the list of popular names.
 
-## Back-end
+## Degradation
 
-Seven processes around one PostgreSQL database: collector, two stages, two helpers and two web
-processes (the dashboard, and a public read-only copy that shows account names as pseudonyms).
-Layers, SOLID, error handling, logging, deployment, tests with coverage and the checklist of
-the criterion are in [documentation/backend/](documentation/backend/README.md).
+Only the npm registry is necessary. Each other source gives one group of features, and the
+system works without it:
 
-## Deployment and containers
+| Source that is away | What is lost | What the reader sees |
+|---|---|---|
+| ecosyste.ms | `repo_archived`, `repo_inactive`, `publisher_recent` | the card lists the source with `error` or `quota` |
+| deps.dev | `provenance_repo_mismatch` | the same |
+| GitHub | `git_head_unknown`, `repo_missing` | the same |
+| RDAP | `email_domain_young`, `email_domain_expired` | the same |
+| ecosyste.ms, list of popular names | nothing at once: stage 1 uses the last snapshot | the status tile shows the date of the snapshot |
+| npm registry | enrichment stops; collection resumes from the cursor | the health endpoint answers 503 after 5 minutes |
 
-`docker compose -f compose.full.yml up -d --build` starts the whole system on one machine: the
-database and the seven services, on isolated networks, each with a health check. The image, the
-containers, the environments, the production set-up and the checklist of the containerisation
-criterion with a check for each item are in [documentation/deployment/](documentation/deployment/README.md).
+A score with a skipped source is a lower bound. The card says which sources answered, so an
+analyst knows what the score is based on.
 
-## Integration with external APIs
+## Measured use
 
-Five public services give the system its data: the npm registry, ecosyste.ms, deps.dev, the
-GitHub REST API and RDAP. Budgets per source, the priority queue, caching, retries and what
-happens when a source is away are in [documentation/external-apis/](documentation/external-apis/README.md).
+Thirty days to 2 December 2026, from `source_usage` (the same numbers are on the public
+*Statistics* page):
 
-## Front-end
+| Source | Requests | Errors | Share of errors | Skipped by budget |
+|---|---|---|---|---|
+| npm registry (package documents) | 246 239 | 1 717 | 0.70 % | 0 |
+| ecosyste.ms | 116 146 | 577 | 0.50 % | 0 |
+| deps.dev | 84 323 | 6 | 0.01 % | 0 |
+| GitHub | 38 793 | 12 | 0.03 % | 0 |
+| RDAP | 1 408 | 40 | 2.84 % | 0 |
 
-The dashboard is a single-page application on Preact, in `src/web/static/`: pages in `views/`,
-shared components in `components.js`, `layout.js` and `verdict-form.js`, the services that talk
-to the server in `api.js` and `ws.js`, validation in `forms.js`, error handling in `errors.js`.
-Architecture, user flows, the reasons for the stack and the checklist of the criterion are in
-[documentation/frontend/](documentation/frontend/README.md).
+That is about 16 000 requests a day for about 100 000 registry events a day. Without stage 1
+every event would need enrichment; the evaluation puts the saving at 97.5 %
+(`evaluation/report.md` on the main branch). No request was skipped by a budget in this
+period: the budgets are above the real need, and they are a guard for a burst, not a brake.
 
-| Command | What it does |
+## Parsing and validation
+
+An answer of an external service is not trusted. `parseChangesResponse` checks the feed page:
+positions are numbers, they increase, and the page does not go behind the cursor; a page that
+fails is an error and is fetched again. The analysers of `external.ts` are pure functions from
+an answer to features; a missing or oddly shaped field gives no feature and no exception. They
+are tested with answers in the format of the real services.
+
+## Tests
+
+| File | What |
 |---|---|
-| `npm run build:web` | production bundle with esbuild into `src/web/static/dist/`; the server serves it when it exists |
-| `npm test` | unit and component tests (no browser, no database) |
-| `npm run test:e2e` | three user flows in a headless Chrome or Edge, on the development database |
-| `npm run lint`, `npm run format` | Biome: check, and rewrite |
+| `test/feed.test.ts` | a feed page in the real format; an empty page; a position as a string; a cursor that goes back; a malformed answer; growth and cap of the back-off |
+| `test/stage2-external.test.ts` | one test per source and feature (archived repository, recent publisher, attested repository that differs, missing commit, fresh and expired domain); the token bucket refills over time; an enrichment where GitHub is skipped by the budget still gives a score; a version that is not in the document yet is deferred; a document that does not come is retried |
+| `test/stage2-registry.test.ts` | the analysis of the package document |
 
-## Adaptive UI
+The tests pass a fake source client to `enrichCandidate`; no test calls a real service.
 
-The dashboard works on a phone, a tablet and a desktop, in both orientations, with browser zoom
-and with a text size chosen by the viewer. The material of this part is in
-[documentation/adaptive-ui/](documentation/adaptive-ui/): layouts for three devices and the
-component library as a PDF, screenshots, and the results of two checks —
-`node scripts/ui-audit.mjs <base-url> <out-dir>` (overflow, navigation, touch targets on nine
-screen sizes) and `node scripts/ui-contrast.mjs` (text contrast of both palettes). The live
-component library is at `/npm/static/kit.html`.
+## Requirements of the criterion
+
+The criterion is the one of the approved project description.
+
+| Requirement | Status | Where |
+|---|---|---|
+| Independent sources: npm registry, GitHub REST API, RDAP, deps.dev, ecosyste.ms | done | table *The sources* |
+| Different authentication schemes | done | anonymous with `User-Agent`; bearer token with an API version; a redirecting bootstrap service |
+| Different rate limits | done | a token bucket per source; the server's own limit is honoured for GitHub |
+| Queue with quota control and priorities | done | `loadQueue`, `Budget` |
+| Response caching | done for RDAP and the list of popular names | section *Caching* |
+| Retries with exponential delay | done | `lib/backoff.ts`; feed, package document, storage |
+| Correct degradation when a source is away | done | section *Degradation* |
+
+## Known limits
+
+- The answers of ecosyste.ms, deps.dev and GitHub are not cached: each is asked once per
+  event, and an event is enriched once.
+- Only GitHub's rate-limit headers are read. A 429 of another source is counted as an error.
+- The secondary sources are not retried. A source that is away for an hour leaves an hour of
+  events without its features; they are not asked again later.
+- ecosyste.ms is one service for three uses. When it is away, two feature groups and the
+  daily list are affected together.
 
 ## Running
 
@@ -145,24 +207,3 @@ npm run check                                    # every check, nothing skipped:
 ```
 
 The web process listens on `127.0.0.1:8090`; expose it with `deploy/nginx-npm-monitor.conf` or an SSH tunnel.
-
-## Layout
-
-```
-src/
-  config.ts, db.ts, log.ts, migrate.ts
-  db/           migration runner, reference data, test-data loader
-  maintenance/  daily: partitions, retention, refresh of daily totals
-  collector/    polls the changes feed → feed_event (monthly partitions)
-  popular/      daily snapshot of the top popular packages
-  stage1/       stage 1 engine (no I/O), prescore, candidates
-  stage2/       candidate enrichment, final score, evidence snapshot, alerts
-  api/          OpenAPI contract, REST router, WebSocket stream, Swagger UI, static serving
-  web/          web process (CSP, routing); static/ — the SPA
-  lib/          shared utilities
-migrations/     SQL schema (applied in name order)
-test/           node:test (server and client units)
-documentation/  thesis/ (explanatory note: Markdown, build.mjs, convert.ps1), criterion documents, package.mjs (submission archive)
-scripts/        deployment
-deploy/         nginx snippet, log-shipping overlay (Grafana Alloy)
-```
