@@ -1,0 +1,20 @@
+# Only package.json, package-lock.json, migrations/, src/ and scripts/build-web.mjs enter the
+# build. Of src/, the final stage of the Dockerfile leaves out the replay tool and the source
+# modules of the dashboard (the bundle stage still needs the modules, so they are not listed here).
+.git
+.github
+.env
+.env.*
+.deploy.env
+node_modules
+src/web/static/dist
+coverage
+test
+evaluation
+documentation
+notes
+deploy
+db
+*.md
+*.docx
+compose*.y*ml

@@ -1,0 +1,10 @@
+# The default of this directory: `docker compose up -d --build` starts the whole system on one
+# machine (the database and the seven services) from compose.full.yml. Nothing else is needed.
+#
+#   compose.full.yml   the whole system in containers: review, demonstration, a new deployment
+#   compose.dev.yml    only the database, for development and the tests on the host
+#   compose.prod.yml   production: the PostgreSQL of the host, host network (scripts/deploy.sh)
+name: npm-monitor-full
+
+include:
+  - compose.full.yml
