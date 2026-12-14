@@ -21,7 +21,6 @@
     "check": "node scripts/check.mjs",
     "typecheck": "tsc && tsc -p tsconfig.client.json",
     "test": "node --test --test-timeout=120000 \"test/**/*.test.ts\"",
-    "docs:pdf": "node documentation/thesis/build.mjs && pwsh -NoProfile -File documentation/thesis/convert.ps1",
     "api:spec": "node scripts/api-spec.mjs",
     "api:types": "node scripts/api-types.mjs",
     "api:examples": "node scripts/api-examples.mjs",
